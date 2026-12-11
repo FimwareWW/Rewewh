@@ -1,5 +1,8 @@
-// M5Cardputer ADV: WPS PIN подключение + информация о Wi-Fi
-// Клавиши: , = назад   / = вперёд   Enter = действие на странице
+// M5Cardputer ADV: Wi-Fi scan -> select network -> WPS PIN connect -> info pages
+// Keys during scan list:   , = up      / = down      Enter = select / rescan if empty
+// Keys on info pages:      , = prev page   / = next page   Enter = action on page
+// NOTE: UI text is kept in English on purpose -- the default M5GFX font has
+// no Cyrillic glyphs, so Russian text silently disappears from the screen.
 #include <M5Cardputer.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
@@ -9,19 +12,37 @@
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
 
-void drawPage();
+// ---------- state machine ----------
+enum AppState { ST_SCAN, ST_WPS, ST_INFO };
+AppState state = ST_SCAN;
+
+// ---------- scan/select state ----------
+#define MAX_NETS 30
+String netSsid[MAX_NETS];
+int netRssi[MAX_NETS];
+int netCount = 0;
+int selIndex = 0;
+
+// ---------- wps state ----------
 static volatile bool wpsOk = false, wpsFail = false, pinReady = false;
 static char wpsPin[9] = "";
 static esp_wps_config_t wpsCfg;
+String chosenSsid = "";
 
+// ---------- info page state ----------
 String secStr = "?";
-String speedStr = "нажми Enter";
+String speedStr = "press Enter";
 String devices[40];
 int devCount = -1;
 bool showPass = false;
 int page = 0;
 const int PAGES = 5;
 
+void drawScanList();
+void drawWpsWaiting();
+void drawPage();
+
+// ---------------------------------------------------------------------
 void onEvent(arduino_event_id_t ev, arduino_event_info_t info) {
   switch (ev) {
     case ARDUINO_EVENT_WPS_ER_PIN:
@@ -37,7 +58,7 @@ void onEvent(arduino_event_id_t ev, arduino_event_info_t info) {
 
 const char* encName(wifi_auth_mode_t t) {
   switch (t) {
-    case WIFI_AUTH_OPEN: return "Открытая";
+    case WIFI_AUTH_OPEN: return "Open";
     case WIFI_AUTH_WEP: return "WEP";
     case WIFI_AUTH_WPA_PSK: return "WPA-PSK";
     case WIFI_AUTH_WPA2_PSK: return "WPA2-PSK";
@@ -45,7 +66,7 @@ const char* encName(wifi_auth_mode_t t) {
     case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-Enterprise";
     case WIFI_AUTH_WPA3_PSK: return "WPA3-PSK";
     case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3-PSK";
-    default: return "Другая";
+    default: return "Other";
   }
 }
 
@@ -58,13 +79,62 @@ void header(const char* t) {
   M5Cardputer.Display.fillScreen(BLACK);
   M5Cardputer.Display.setCursor(0, 0);
   M5Cardputer.Display.setTextSize(1.3);
-  line(String(t) + "  [" + String(page + 1) + "/" + String(PAGES) + "]", CYAN);
+  line(t, CYAN);
 }
 
-void startWps() {
+// ---------------------------------------------------------------------
+// Step 1: scan networks
+// ---------------------------------------------------------------------
+void doScan() {
+  M5Cardputer.Display.fillScreen(BLACK);
+  M5Cardputer.Display.setCursor(0, 0);
+  M5Cardputer.Display.setTextSize(1.3);
+  line("Scanning WiFi...", YELLOW);
+
   WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true);
+  WiFi.disconnect(true, true);
+  delay(100);
+  int n = WiFi.scanNetworks();
+  netCount = 0;
+  for (int i = 0; i < n && netCount < MAX_NETS; i++) {
+    if (WiFi.SSID(i).length() == 0) continue;
+    netSsid[netCount] = WiFi.SSID(i);
+    netRssi[netCount] = WiFi.RSSI(i);
+    netCount++;
+  }
+  WiFi.scanDelete();
+  selIndex = 0;
+  drawScanList();
+}
+
+void drawScanList() {
+  header("Select network");
+  M5Cardputer.Display.setTextSize(1);
+  if (netCount == 0) {
+    line("No networks found.", RED);
+    line("Press Enter to rescan.", DARKGREY);
+    return;
+  }
+  int first = 0;
+  int visible = 9;
+  if (selIndex >= visible) first = selIndex - visible + 1;
+  for (int i = first; i < netCount && i < first + visible; i++) {
+    String prefix = (i == selIndex) ? "> " : "  ";
+    line(prefix + netSsid[i] + "  (" + String(netRssi[i]) + "dBm)",
+         i == selIndex ? GREEN : WHITE);
+  }
+  M5Cardputer.Display.setTextColor(DARKGREY);
+  M5Cardputer.Display.println("Up/Down , / .  Enter=select");
+}
+
+// ---------------------------------------------------------------------
+// Step 2: start WPS for the chosen network
+// ---------------------------------------------------------------------
+void startWps() {
   WiFi.onEvent(onEvent);
+  wpsOk = false;
+  wpsFail = false;
+  pinReady = false;
   memset(&wpsCfg, 0, sizeof(wpsCfg));
   wpsCfg.wps_type = WPS_TYPE_PIN;
   strcpy(wpsCfg.factory_info.manufacturer, "M5Stack");
@@ -72,9 +142,39 @@ void startWps() {
   strcpy(wpsCfg.factory_info.model_name, "CardputerADV");
   strcpy(wpsCfg.factory_info.device_name, "Cardputer");
   esp_wifi_wps_enable(&wpsCfg);
-  esp_wifi_wps_start();   // FIX: в новых версиях esp-idf/arduino-esp32 функция без аргументов
+  esp_wifi_wps_start();
 }
 
+void drawWpsWaiting() {
+  header("WPS PIN");
+  M5Cardputer.Display.setTextSize(1);
+  line("Network: " + chosenSsid);
+  line("Starting WPS...");
+}
+
+void drawWpsPin() {
+  M5Cardputer.Display.fillScreen(BLACK);
+  M5Cardputer.Display.setCursor(0, 0);
+  M5Cardputer.Display.setTextSize(1.3);
+  line("Enter this PIN on", YELLOW);
+  line("your router's WPS page:");
+  M5Cardputer.Display.setTextSize(3);
+  line(wpsPin, GREEN);
+  M5Cardputer.Display.setTextSize(1.2);
+  line("Waiting for connection...", DARKGREY);
+}
+
+void drawWpsFailed() {
+  M5Cardputer.Display.fillScreen(BLACK);
+  M5Cardputer.Display.setCursor(0, 0);
+  M5Cardputer.Display.setTextSize(1.3);
+  line("WPS failed / timeout", RED);
+  line("Press Enter to try again");
+}
+
+// ---------------------------------------------------------------------
+// Step 3: info pages (after connected)
+// ---------------------------------------------------------------------
 void scanSecurity() {
   secStr = "?";
   int n = WiFi.scanNetworks();
@@ -85,14 +185,14 @@ void scanSecurity() {
 }
 
 void speedTest() {
-  speedStr = "тест...";
+  speedStr = "testing...";
   drawPage();
   HTTPClient http;
   http.begin("http://speed.cloudflare.com/__down?bytes=4000000");
   http.setTimeout(10000);
   uint32_t t0 = millis();
   int code = http.GET();
-  if (code != 200) { speedStr = "ошибка HTTP " + String(code); http.end(); return; }
+  if (code != 200) { speedStr = "HTTP error " + String(code); http.end(); return; }
   WiFiClient* s = http.getStreamPtr();
   size_t total = 0;
   uint8_t buf[1024];
@@ -104,18 +204,16 @@ void speedTest() {
   }
   float sec = (millis() - t0) / 1000.0f;
   http.end();
-  if (sec <= 0 || total == 0) { speedStr = "нет данных"; return; }
-  speedStr = String(total * 8.0f / sec / 1e6f, 1) + " Мбит/с";
+  if (sec <= 0 || total == 0) { speedStr = "no data"; return; }
+  speedStr = String(total * 8.0f / sec / 1e6f, 1) + " Mbps";
 }
 
 void scanDevices() {
   devCount = 0;
   IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask();
-  uint32_t base = (uint32_t)ip & (uint32_t)mask;       // little-endian представление
-  uint32_t hostBits = ~(uint32_t)mask;
+  uint32_t base = (uint32_t)ip & (uint32_t)mask;
   WiFiUDP udp;
   udp.begin(0);
-  // 1) шлём UDP по всем адресам /24, чтобы вызвать ARP
   for (int h = 1; h < 255; h++) {
     IPAddress b(base);
     IPAddress t(b[0], b[1], b[2], h);
@@ -125,7 +223,6 @@ void scanDevices() {
     delay(8);
   }
   delay(500);
-  // 2) читаем ARP-таблицу
   struct netif* nif = netif_default;
   for (int h = 1; h < 255 && devCount < 40; h++) {
     ip4_addr_t a;
@@ -141,128 +238,153 @@ void scanDevices() {
     }
   }
   udp.stop();
-  (void)hostBits;
 }
 
 void drawPage() {
   M5Cardputer.Display.setTextSize(1);
   switch (page) {
     case 0:
-      header("Сеть");
+      header(("Network  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
       M5Cardputer.Display.setTextSize(1);
       line("SSID: " + WiFi.SSID());
-      line("Защита: " + secStr);
+      line("Security: " + secStr);
       line("BSSID: " + WiFi.BSSIDstr());
-      line("Канал: " + String(WiFi.channel()));
-      line("Сигнал: " + String(WiFi.RSSI()) + " дБм");
-      line("Статус: " + String(WiFi.status() == WL_CONNECTED ? "подключено" : "нет связи"));
+      line("Channel: " + String(WiFi.channel()));
+      line("Signal: " + String(WiFi.RSSI()) + " dBm");
+      line("Status: " + String(WiFi.status() == WL_CONNECTED ? "connected" : "no link"));
       break;
     case 1:
-      header("IP-адреса");
+      header(("IP info  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
       M5Cardputer.Display.setTextSize(1);
       line("IP: " + WiFi.localIP().toString());
-      line("Маска: " + WiFi.subnetMask().toString());
-      line("Шлюз: " + WiFi.gatewayIP().toString());
+      line("Mask: " + WiFi.subnetMask().toString());
+      line("Gateway: " + WiFi.gatewayIP().toString());
       line("DNS: " + WiFi.dnsIP().toString());
       line("MAC: " + WiFi.macAddress());
       break;
     case 2:
-      header("Пароль");
+      header(("Password  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
       M5Cardputer.Display.setTextSize(1);
       line("SSID: " + WiFi.SSID());
-      line(showPass ? ("Пароль: " + WiFi.psk()) : String("Пароль: ******** (Enter)"));
+      line(showPass ? ("Password: " + WiFi.psk()) : String("Password: ******** (Enter)"));
       break;
     case 3:
-      header("Скорость");
+      header(("Speed test  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
       M5Cardputer.Display.setTextSize(1);
-      line("Загрузка: " + speedStr);
-      line("(Enter = запустить тест)", DARKGREY);
+      line("Download: " + speedStr);
+      line("(Enter = run test)", DARKGREY);
       break;
     case 4:
-      header("Устройства");
+      header(("Devices  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
       M5Cardputer.Display.setTextSize(1);
-      if (devCount < 0) line("Enter = сканировать", DARKGREY);
+      if (devCount < 0) line("Enter = scan network", DARKGREY);
       else {
-        line("Найдено: " + String(devCount), GREEN);
+        line("Found: " + String(devCount), GREEN);
         for (int i = 0; i < devCount && i < 12; i++) line(devices[i]);
       }
       break;
   }
 }
 
+// ---------------------------------------------------------------------
 void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
-  M5Cardputer.Display.setRotation(0);   // FIX: в новых версиях M5GFX нумерация сдвинулась на 1;
-                                         // старое "1" (нормальная ориентация с клавиатурой снизу) теперь "0"
+  M5Cardputer.Display.setRotation(0);
   M5Cardputer.Display.fillScreen(BLACK);
   M5Cardputer.Display.setTextSize(1.3);
 
-  M5Cardputer.Display.setCursor(0, 0);
-  line("WPS PIN", CYAN);
-  line("Запускаю WPS...");
-  startWps();
-
-  uint32_t t0 = millis();
-  bool shown = false;
-  while (!wpsOk && !wpsFail && millis() - t0 < 130000) {
-    if (pinReady && !shown) {
-      shown = true;
-      M5Cardputer.Display.fillScreen(BLACK);
-      M5Cardputer.Display.setCursor(0, 0);
-      M5Cardputer.Display.setTextSize(1.3);
-      line("Введи этот PIN в роутере", YELLOW);
-      line("(WPS -> PIN клиента):");
-      M5Cardputer.Display.setTextSize(3);
-      line(wpsPin, GREEN);
-      M5Cardputer.Display.setTextSize(1.3);
-      line("Жду подключения...", DARKGREY);
-    }
-    delay(100);
-  }
-  if (!wpsOk) {
-    M5Cardputer.Display.fillScreen(BLACK);
-    M5Cardputer.Display.setCursor(0, 0);
-    line("WPS не удался / таймаут", RED);
-    line("Перезагрузи устройство");
-    while (true) delay(1000);
-  }
-
-  esp_wifi_wps_disable();
-  delay(100);
-  WiFi.begin();
-  t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
-  if (WiFi.status() != WL_CONNECTED) {
-    M5Cardputer.Display.fillScreen(BLACK);
-    M5Cardputer.Display.setCursor(0, 0);
-    line("Не удалось подключиться", RED);
-    while (true) delay(1000);
-  }
-  scanSecurity();
-  drawPage();
+  state = ST_SCAN;
+  doScan();
 }
 
 void loop() {
   M5Cardputer.update();
-  if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
-    auto st = M5Cardputer.Keyboard.keysState();
-    bool redraw = true;
-    for (char c : st.word) {
-      if (c == '/') page = (page + 1) % PAGES;
-      else if (c == ',') page = (page + PAGES - 1) % PAGES;
-    }
-    if (st.enter) {
-      if (page == 2) showPass = !showPass;
-      else if (page == 3) speedTest();
-      else if (page == 4) {
-        M5Cardputer.Display.fillScreen(BLACK);
-        M5Cardputer.Display.setCursor(0, 0);
-        line("Сканирую сеть...", YELLOW);
-        scanDevices();
+
+  if (state == ST_SCAN) {
+    if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+      auto st = M5Cardputer.Keyboard.keysState();
+      for (char c : st.word) {
+        if (c == '/' && netCount > 0) selIndex = (selIndex + 1) % netCount;
+        else if (c == ',' && netCount > 0) selIndex = (selIndex + netCount - 1) % netCount;
+      }
+      if (st.enter) {
+        if (netCount == 0) {
+          doScan();
+        } else {
+          chosenSsid = netSsid[selIndex];
+          state = ST_WPS;
+          drawWpsWaiting();
+          startWps();
+        }
+      } else {
+        drawScanList();
       }
     }
-    if (redraw) drawPage();
+    return;
   }
-  delay(20);
+
+  if (state == ST_WPS) {
+    static bool shownPin = false;
+    if (pinReady && !shownPin) {
+      shownPin = true;
+      drawWpsPin();
+    }
+    if (wpsOk) {
+      esp_wifi_wps_disable();
+      delay(100);
+      WiFi.begin();
+      uint32_t t0 = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
+      if (WiFi.status() == WL_CONNECTED) {
+        scanSecurity();
+        page = 0;
+        state = ST_INFO;
+        drawPage();
+      } else {
+        M5Cardputer.Display.fillScreen(BLACK);
+        M5Cardputer.Display.setCursor(0, 0);
+        M5Cardputer.Display.setTextSize(1.3);
+        line("Could not connect", RED);
+        line("Press Enter to retry");
+        state = ST_WPS;
+        wpsOk = false;
+        wpsFail = true;
+      }
+    } else if (wpsFail) {
+      drawWpsFailed();
+      if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+        auto st = M5Cardputer.Keyboard.keysState();
+        if (st.enter) {
+          wpsFail = false;
+          shownPin = false;
+          state = ST_SCAN;
+          doScan();
+        }
+      }
+    }
+    return;
+  }
+
+  if (state == ST_INFO) {
+    if (M5Cardputer.Keyboard.isChange() && M5Cardputer.Keyboard.isPressed()) {
+      auto st = M5Cardputer.Keyboard.keysState();
+      for (char c : st.word) {
+        if (c == '/') page = (page + 1) % PAGES;
+        else if (c == ',') page = (page + PAGES - 1) % PAGES;
+      }
+      if (st.enter) {
+        if (page == 2) showPass = !showPass;
+        else if (page == 3) speedTest();
+        else if (page == 4) {
+          M5Cardputer.Display.fillScreen(BLACK);
+          M5Cardputer.Display.setCursor(0, 0);
+          line("Scanning network...", YELLOW);
+          scanDevices();
+        }
+      }
+      drawPage();
+    }
+    delay(20);
+  }
 }
