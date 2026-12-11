@@ -2,6 +2,8 @@ name: Build firmware
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,3 +21,13 @@ jobs:
             .pio/build/cardputer/firmware.bin
             .pio/build/cardputer/bootloader.bin
             .pio/build/cardputer/partitions.bin
+      - name: Publish release with bin files
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            .pio/build/cardputer/firmware.bin \
+            .pio/build/cardputer/bootloader.bin \
+            .pio/build/cardputer/partitions.bin \
+            --title "Firmware build ${{ github.run_number }}" \
+            --notes "Automated build"
