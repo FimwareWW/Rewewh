@@ -36,7 +36,7 @@ String devices[40];
 int devCount = -1;
 bool showPass = false;
 int page = 0;
-const int PAGES = 5;
+const int PAGES = 6;
 
 void drawScanList();
 void drawWpsWaiting();
@@ -283,6 +283,20 @@ void drawPage() {
         for (int i = 0; i < devCount && i < 12; i++) line(devices[i]);
       }
       break;
+    case 5: {
+      header(("IMU  [" + String(page + 1) + "/" + String(PAGES) + "]").c_str());
+      M5Cardputer.Display.setTextSize(1.3);
+      if (!M5.Imu.isEnabled()) { line("IMU not found", RED); break; }
+      M5.Imu.update();
+      auto v = M5.Imu.getImuData();
+      line("AX: " + String(v.accel.x, 1));
+      line("AY: " + String(v.accel.y, 1));
+      line("AZ: " + String(v.accel.z, 1));
+      line("GX: " + String(v.gyro.x, 1));
+      line("GY: " + String(v.gyro.y, 1));
+      line("GZ: " + String(v.gyro.z, 1));
+      break;
+    }
   }
 }
 
@@ -384,7 +398,7 @@ void loop() {
         }
       }
       drawPage();
-    }
-    delay(20);
+    } else if (page == 5) drawPage();  // live IMU
+    delay(page == 5 ? 150 : 20);
   }
 }
